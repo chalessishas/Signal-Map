@@ -1341,10 +1341,10 @@ a {
   }
 
   .map-legend {
-    bottom: auto;
-    top: 16px;
-    left: auto;
-    right: 16px;
+    bottom: 16px;
+    left: 16px;
+    top: auto;
+    right: auto;
   }
 
   .theme-toggle {
@@ -1355,33 +1355,8 @@ a {
     right: 12px;
   }
 
-  /* Radio player: compact circular button */
-  .radio-player {
-    bottom: 16px;
-    right: 16px;
-    min-width: unset;
-    max-width: unset;
-  }
-
-  .radio-player:not(.radio-player--expanded) {
-    border-radius: 50%;
-    width: 48px;
-    height: 48px;
-  }
-
-  .radio-player:not(.radio-player--expanded) .radio-player-bar {
-    justify-content: center;
-    padding: 8px;
-  }
-
-  .radio-player:not(.radio-player--expanded) .radio-track-info,
-  .radio-player:not(.radio-player--expanded) .radio-period-icon {
-    display: none;
-  }
-
-  .radio-player--expanded {
-    min-width: 260px;
-    border-radius: var(--radius);
+  .search-dropdown {
+    width: min(320px, calc(100vw - 24px));
   }
 }
 
@@ -1860,6 +1835,64 @@ a {
   padding: 1px 5px;
   border-radius: 3px;
   flex-shrink: 0;
+}
+
+/* Mobile overrides placed after widget base styles so CSS cascade applies properly */
+@media (max-width: 768px) {
+  .chat-fab {
+    bottom: 128px;
+    right: 16px;
+  }
+
+  .chat-panel {
+    left: 16px;
+    right: 16px;
+    bottom: 180px;
+    width: auto;
+    max-width: calc(100vw - 32px);
+    max-height: 60vh;
+  }
+
+  .newscast {
+    bottom: 72px;
+    right: 16px;
+    max-width: calc(100vw - 96px);
+  }
+
+  .newscast--expanded {
+    left: 16px;
+    right: 16px;
+    max-width: calc(100vw - 32px);
+  }
+
+  .radio-player {
+    bottom: 16px;
+    right: 16px;
+    min-width: unset;
+    max-width: unset;
+  }
+
+  .radio-player:not(.radio-player--expanded) {
+    border-radius: 50%;
+    width: 48px;
+    height: 48px;
+  }
+
+  .radio-player:not(.radio-player--expanded) .radio-player-bar {
+    justify-content: center;
+    padding: 8px;
+  }
+
+  .radio-player:not(.radio-player--expanded) .radio-track-info,
+  .radio-player:not(.radio-player--expanded) .radio-period-icon {
+    display: none;
+  }
+
+  .radio-player--expanded {
+    min-width: 260px;
+    max-width: calc(100vw - 32px);
+    border-radius: var(--radius);
+  }
 }
 
 /* ═══════════════════════════════════════════

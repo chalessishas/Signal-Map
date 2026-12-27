@@ -1,5 +1,7 @@
 // src/lib/radio.ts
 
+import { CAMPUS_TIMEZONE, getZonedDateParts } from "@/lib/time";
+
 export type Period = "morning" | "daytime" | "evening" | "night";
 
 export type PeriodConfig = {
@@ -17,12 +19,7 @@ export const PERIOD_CONFIG: Record<Period, PeriodConfig> = {
 
 /** Returns the current period based on US Eastern time. */
 export function getCurrentPeriod(now = new Date()): Period {
-  const formatter = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    hour: "numeric",
-    hour12: false,
-  });
-  const hour = parseInt(formatter.format(now), 10);
+  const { hour } = getZonedDateParts(now, CAMPUS_TIMEZONE);
 
   if (hour >= 7 && hour < 9) return "morning";
   if (hour >= 9 && hour < 17) return "daytime";
@@ -49,6 +46,61 @@ export function shuffle<T>(arr: T[]): T[] {
   return a;
 }
 
+/**
+ * Decode a DashScope SSE response body into concatenated raw audio bytes.
+ * Each SSE chunk carries an independently base64-encoded payload.
+ */
+export function decodeDashScopeSseAudio(body: string): Buffer {
+  const dataLines = body.split(/\r?\n/).filter((l) => l.startsWith("data:"));
+  const buffers: Buffer[] = [];
+
+  for (const line of dataLines) {
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+
+    let parsed: { code?: string; message?: string; output?: { audio?: { data?: string } } };
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+
+    if (parsed.code) {
+      throw new Error(`DashScope TTS: ${parsed.code} ${parsed.message ?? ""}`.trim());
+    }
+
+    const b64 = parsed.output?.audio?.data;
+    if (b64) {
+      buffers.push(Buffer.from(b64, "base64"));
+    }
+  }
+
+  if (buffers.length === 0) {
+    throw new Error("DashScope TTS: no audio data in response");
+  }
+
+  return Buffer.concat(buffers);
+}
+
+/**
+ * Repair RIFF/data chunk sizes on a streamed WAV buffer so all browsers play
+ * the complete concatenated PCM payload instead of stopping after chunk 1.
+ */
+export function finalizeWavBuffer(raw: Buffer): Buffer {
+  if (
+    raw.length >= 44 &&
+    raw.subarray(0, 4).toString("ascii") === "RIFF" &&
+    raw.subarray(8, 12).toString("ascii") === "WAVE" &&
+    raw.subarray(36, 40).toString("ascii") === "data"
+  ) {
+    const out = Buffer.from(raw);
+    out.writeUInt32LE(out.length - 8, 4);
+    out.writeUInt32LE(out.length - 44, 40);
+    return out;
+  }
+  return raw;
+}
+
 /** Call DeepSeek to generate announcement text. */
 export async function generateAnnouncementText(
   period: Period,
@@ -59,7 +111,7 @@ export async function generateAnnouncementText(
 
   const config = PERIOD_CONFIG[period];
   const etTime = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
+    timeZone: CAMPUS_TIMEZONE,
     hour: "numeric",
     minute: "2-digit",
     hour12: true,
@@ -86,11 +138,14 @@ export async function generateAnnouncementText(
       max_tokens: 150,
       temperature: 0.9,
     }),
+    signal: AbortSignal.timeout(20_000),
   });
 
   if (!res.ok) throw new Error(`DeepSeek API error: ${res.status}`);
-  const data = await res.json();
-  return data.choices[0].message.content.trim();
+  const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const content = data.choices?.[0]?.message?.content?.trim();
+  if (!content) throw new Error("DeepSeek API returned empty announcement");
+  return content;
 }
 
 /** Call DashScope qwen3-tts-flash to synthesize speech. Returns base64 WAV audio. */
@@ -115,27 +170,13 @@ export async function synthesizeSpeech(text: string): Promise<string> {
           language_type: "English",
         },
       }),
+      signal: AbortSignal.timeout(30_000),
     },
   );
 
   if (!res.ok) throw new Error(`DashScope TTS error: ${res.status}`);
 
-  // SSE response: each chunk has independently base64-encoded audio
-  // Must decode each chunk separately, then concat raw bytes, then re-encode
   const body = await res.text();
-  const dataLines = body.split("\n").filter((l) => l.startsWith("data:"));
-
-  const buffers: Buffer[] = [];
-  for (const line of dataLines) {
-    const parsed = JSON.parse(line.slice(5));
-    if (parsed.code) throw new Error(`DashScope TTS: ${parsed.code} ${parsed.message}`);
-    const b64 = parsed.output?.audio?.data;
-    if (b64) buffers.push(Buffer.from(b64, "base64"));
-  }
-
-  if (buffers.length === 0) throw new Error("DashScope TTS: no audio data in response");
-
-  // First chunk has WAV header, rest are raw PCM — concat all
-  const combined = Buffer.concat(buffers);
-  return combined.toString("base64");
+  const combined = decodeDashScopeSseAudio(body);
+  return finalizeWavBuffer(combined).toString("base64");
 }

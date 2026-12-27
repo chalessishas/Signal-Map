@@ -5,12 +5,16 @@ function simplify(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+const STOP_WORDS = new Set(["at", "in", "of", "on", "to", "by", "or", "an", "as", "is", "it", "the", "and"]);
+
 /** Split into lowercase alpha-only tokens for word-level matching */
 function tokenize(text: string): string[] {
-  return text
+  const all = text
     .toLowerCase()
     .split(/[^a-z]+/)
     .filter((t) => t.length > 1);
+  const filtered = all.filter((t) => !STOP_WORDS.has(t));
+  return filtered.length > 0 ? filtered : all;
 }
 
 /**
@@ -18,7 +22,7 @@ function tokenize(text: string): string[] {
  * Returns a value between 0 (no match) and 1 (perfect).
  * Uses a combination of substring inclusion and token overlap.
  */
-function matchScore(source: string, candidate: string): number {
+export function matchScore(source: string, candidate: string): number {
   const sSimple = simplify(source);
   const cSimple = simplify(candidate);
 
@@ -37,9 +41,14 @@ function matchScore(source: string, candidate: string): number {
 
   let matched = 0;
   for (const ct of cTokens) {
-    if (sTokens.some((st) => st.includes(ct) || ct.includes(st))) {
-      matched++;
-    }
+    const tokenMatched = sTokens.some((st) => {
+      if (st === ct) return true;
+      const minLen = Math.min(st.length, ct.length);
+      if (minLen >= 4) return st.includes(ct) || ct.includes(st);
+      if (minLen === 3) return st.startsWith(ct) || ct.startsWith(st);
+      return false;
+    });
+    if (tokenMatched) matched++;
   }
 
   const overlap = matched / cTokens.length;
@@ -48,7 +57,7 @@ function matchScore(source: string, candidate: string): number {
 }
 
 /** Haversine distance in meters */
-function distanceMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+export function distanceMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371000;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
   const dLng = ((lng2 - lng1) * Math.PI) / 180;
@@ -58,7 +67,7 @@ function distanceMeters(lat1: number, lng1: number, lat2: number, lng2: number):
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-type BuildingRow = {
+export type BuildingRow = {
   id: string;
   name: string;
   lat: number;
@@ -80,39 +89,61 @@ const ABBREVIATIONS: Record<string, string> = {
   "pcm": "phillips hall",
 };
 
-/**
- * Direct location text → building ID mappings for locations the fuzzy matcher can't resolve.
- * Covers: typos, informal names, sub-locations within known buildings.
- */
-const DIRECT_MAPPINGS: Record<string, string> = {
-  // Typos
-  "aumni hall": "bld_015",           // "Aumni Hall 0207" → Alumni Hall
-  // Informal / partial names
-  "genome science": "bld_020",       // Genome Sciences Building
-  "genome": "bld_020",
-  "smith": "bld_026",                // Dean E. Smith Center
-  "bell": "bld_076",                 // Bell Hall
-  "cuab": "bld_001",                 // CUAB Suite is in Student Union
-  "cuab suite": "bld_001",
-  "library data services": "bld_018", // Davis Library
-  "media and design center": "bld_143", // Curtis Media Center
-  "weaver": "bld_001",               // Weavers Grove events default to Student Union (closest hub)
-  "weavers grove": "bld_001",
-  "weavers grove build": "bld_001",
-  "carolina women's center": "bld_001", // Located in Student Union
+type DirectTarget = {
+  name: string;
+  legacyId: string;
 };
+
+/**
+ * Direct location text → canonical building target mappings for locations the
+ * fuzzy matcher can't resolve (typos, informal names, sub-locations).
+ * Resolved dynamically against `buildings` by canonical name (with legacy ID fallback)
+ * so both production (`bld_xxx` IDs) and freshly seeded databases (CUIDs) work safely
+ * without ever producing a dangling foreign key.
+ */
+const DIRECT_MAPPINGS: Record<string, DirectTarget> = {
+  // Typos
+  "aumni hall": { name: "Alumni Hall", legacyId: "bld_015" },
+  // Informal / partial names
+  "genome science": { name: "Genome Sciences Building", legacyId: "bld_020" },
+  "genome": { name: "Genome Sciences Building", legacyId: "bld_020" },
+  "smith": { name: "Dean E. Smith Center", legacyId: "bld_026" },
+  "bell": { name: "Bell Hall", legacyId: "bld_076" },
+  "cuab": { name: "Student Union", legacyId: "bld_001" },
+  "cuab suite": { name: "Student Union", legacyId: "bld_001" },
+  "library data services": { name: "Davis Library", legacyId: "bld_018" },
+  "media and design center": { name: "Curtis Media Center", legacyId: "bld_143" },
+  "weaver": { name: "Student Union", legacyId: "bld_001" },
+  "weavers grove": { name: "Student Union", legacyId: "bld_001" },
+  "weavers grove build": { name: "Student Union", legacyId: "bld_001" },
+  "carolina women's center": { name: "Student Union", legacyId: "bld_001" },
+};
+
+function resolveDirectTarget(target: DirectTarget, buildings: BuildingRow[]): string | undefined {
+  const targetLower = target.name.toLowerCase();
+  const byName = buildings.find((b) => b.name.toLowerCase() === targetLower);
+  if (byName) return byName.id;
+  const byLegacyId = buildings.find((b) => b.id === target.legacyId);
+  return byLegacyId?.id;
+}
 
 /**
  * Text-only resolution (Strategies 0 / 1a / 1b without coordinate fallback).
  * Extracted so callers can iterate over split multi-location strings
  * ("Phillips 215 / Sitterson 102") part-by-part.
  */
-function resolveByText(locationText: string, buildings: BuildingRow[]): string | undefined {
+export function resolveByText(locationText: string, buildings: BuildingRow[]): string | undefined {
   // Strategy 0: Direct mapping for known typos/informal names
   const locLower = locationText.toLowerCase().replace(/\s+\d+$/, "").trim(); // strip trailing room numbers
-  for (const [pattern, buildingId] of Object.entries(DIRECT_MAPPINGS)) {
-    if (locLower === pattern || locLower.startsWith(pattern + " ")) {
-      return buildingId;
+  for (const [pattern, target] of Object.entries(DIRECT_MAPPINGS)) {
+    if (
+      locLower === pattern ||
+      locLower.startsWith(pattern + " ") ||
+      locLower.startsWith(pattern + ",") ||
+      locLower.startsWith(pattern + "-")
+    ) {
+      const resolvedId = resolveDirectTarget(target, buildings);
+      if (resolvedId) return resolvedId;
     }
   }
 

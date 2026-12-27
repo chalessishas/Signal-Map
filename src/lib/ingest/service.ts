@@ -78,6 +78,7 @@ export async function ingestSource(sourceId: string): Promise<IngestResult> {
               organizer: item.organizer,
               category: item.category,
               isCLE: item.isCLE ?? false,
+              status: "ACTIVE",
               sourceRef: source.id
             }
           });
@@ -164,19 +165,37 @@ export async function ingestSource(sourceId: string): Promise<IngestResult> {
   };
 }
 
-export async function ingestAllSources() {
-  console.log("═══ SignalMap Ingest ═══");
-  const sources = await prisma.eventSource.findMany({ select: { id: true } });
-  const results = [];
+let activeIngestPromise: Promise<IngestResult[]> | null = null;
 
-  for (const source of sources) {
-    const result = await ingestSource(source.id);
-    results.push(result);
+/**
+ * Ingest all configured event sources.
+ * Deduplicates concurrent in-process runs so stale SSR traffic cannot stampede upstream feeds.
+ */
+export async function ingestAllSources(): Promise<IngestResult[]> {
+  if (activeIngestPromise) {
+    return activeIngestPromise;
   }
 
-  const totalNew = results.reduce((s, r) => s + r.newCount, 0);
-  const totalUpdated = results.reduce((s, r) => s + r.updatedCount, 0);
-  console.log(`\n═══ Done: ${totalNew} new, ${totalUpdated} updated across ${results.length} sources ═══\n`);
+  activeIngestPromise = (async () => {
+    console.log("═══ SignalMap Ingest ═══");
+    const sources = await prisma.eventSource.findMany({ select: { id: true } });
+    const results: IngestResult[] = [];
 
-  return results;
+    for (const source of sources) {
+      const result = await ingestSource(source.id);
+      results.push(result);
+    }
+
+    const totalNew = results.reduce((s, r) => s + r.newCount, 0);
+    const totalUpdated = results.reduce((s, r) => s + r.updatedCount, 0);
+    console.log(`\n═══ Done: ${totalNew} new, ${totalUpdated} updated across ${results.length} sources ═══\n`);
+
+    return results;
+  })();
+
+  try {
+    return await activeIngestPromise;
+  } finally {
+    activeIngestPromise = null;
+  }
 }

@@ -2,6 +2,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { isSafeHttpUrl } from "@/lib/auth";
 
 type NewsSource = { title: string; url: string; source: string };
 type Episode = {
@@ -17,25 +18,31 @@ type Episode = {
 
 export function NewscastPlayer() {
   const [episode, setEpisode] = useState<Episode | null>(null);
-  const [loading, setLoading] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
-    fetchLatest();
-    return () => { audioRef.current?.pause(); };
+    void fetchLatest();
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.onended = null;
+      }
+    };
   }, []);
 
   async function fetchLatest() {
     try {
       const res = await fetch("/api/newscast?limit=1");
+      if (!res.ok) return;
       const data = await res.json();
       if (data.episodes?.[0]) {
         setEpisode(data.episodes[0]);
       }
-    } catch { /* no episode yet */ }
+    } catch {
+      // No episode yet
+    }
   }
 
   function handlePlayPause() {
@@ -50,28 +57,10 @@ export function NewscastPlayer() {
       audioRef.current.pause();
       setIsPlaying(false);
     } else {
-      audioRef.current.play().catch(() => setIsPlaying(false));
-      setIsPlaying(true);
-    }
-  }
-
-  async function handleGenerate() {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/cron/newscast?token=" + encodeURIComponent(
-        // Try to get admin token from a hidden field or prompt
-        (document.querySelector<HTMLMetaElement>("meta[name=admin-token]")?.content ?? "")
-      ));
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error ?? `HTTP ${res.status}`);
-      }
-      await fetchLatest();
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
+      audioRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch(() => setIsPlaying(false));
     }
   }
 
@@ -136,18 +125,23 @@ export function NewscastPlayer() {
           {episode.sources.length > 0 && (
             <div className="newscast-sources">
               <div className="newscast-sources-label">Sources</div>
-              {episode.sources.map((s, i) => (
-                <a key={i} href={s.url} target="_blank" rel="noopener noreferrer" className="newscast-source-link">
-                  <span className="newscast-source-name">{s.source}</span>
-                  <span className="newscast-source-title">{s.title}</span>
-                </a>
-              ))}
+              {episode.sources.map((s, i) =>
+                isSafeHttpUrl(s.url) ? (
+                  <a key={i} href={s.url} target="_blank" rel="noopener noreferrer" className="newscast-source-link">
+                    <span className="newscast-source-name">{s.source}</span>
+                    <span className="newscast-source-title">{s.title}</span>
+                  </a>
+                ) : (
+                  <div key={i} className="newscast-source-link">
+                    <span className="newscast-source-name">{s.source}</span>
+                    <span className="newscast-source-title">{s.title}</span>
+                  </div>
+                ),
+              )}
             </div>
           )}
         </div>
       )}
-
-      {error && <div className="newscast-error">{error}</div>}
     </div>
   );
 }

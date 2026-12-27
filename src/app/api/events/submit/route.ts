@@ -5,13 +5,13 @@ import { createSupabaseServer } from "@/lib/supabase/server";
 
 const submitSchema = z
   .object({
-    title: z.string().min(3).max(200),
-    description: z.string().max(2000).optional(),
+    title: z.string().trim().min(3).max(200),
+    description: z.string().trim().max(2000).optional(),
     startTime: z.coerce.date(),
     endTime: z.coerce.date().optional(),
-    buildingId: z.string().optional(),
-    locationText: z.string().max(200).optional(),
-    category: z.string().max(50).optional(),
+    buildingId: z.string().min(1).optional(),
+    locationText: z.string().trim().max(200).optional(),
+    category: z.string().trim().max(50).optional(),
   })
   .refine((d) => d.startTime > new Date(), {
     message: "startTime must be in the future",
@@ -57,7 +57,7 @@ export async function POST(request: NextRequest) {
     update: {},
     create: {
       id: user.id,
-      email: user.email ?? "",
+      email: user.email || `${user.id}@no-email.local`,
       name: user.user_metadata?.name ?? null,
       avatarUrl: user.user_metadata?.avatar_url ?? null,
     },

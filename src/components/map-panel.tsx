@@ -3,6 +3,9 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { format, formatDistanceToNow } from "date-fns";
+import { escapeHtml } from "@/lib/auth";
+import type { Period } from "@/lib/radio";
+import { isEventHappeningNow } from "@/lib/time";
 import type { BuildingSummary, HeatLevel } from "@/lib/types";
 import { SearchPanel } from "@/components/search-panel";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -55,25 +58,7 @@ const HEAT_STYLES: Record<HeatLevel, { fill: string; fillOp: number; stroke: str
   4: { fill: "#fa5252", fillOp: 0.58, stroke: "#e03131", weight: 1.8 },
 };
 
-const BG_STYLE = { fill: "#ced4da", fillOp: 0.18, stroke: "#adb5bd", weight: 0.6 };
 const SELECTED_STYLE = { fill: "#4263eb", fillOp: 0.65, stroke: "transparent", weight: 0 };
-
-/* ─── Category icon mapping ─── */
-
-const CATEGORY_ICONS: Record<string, string> = {
-  Academic: "\u{1F393}",
-  Social: "\u{1F389}",
-  Arts: "\u{1F3A8}",
-  Performance: "\u{1F3AD}",
-  Fitness: "\u{1F3CB}",
-  Career: "\u{1F4BC}",
-  Athletics: "\u{26BD}",
-  Library: "\u{1F4DA}",
-};
-
-function getCategoryIcon(cat: string): string {
-  return CATEGORY_ICONS[cat] ?? "\u{1F4CC}";
-}
 
 /* ─── Helpers ─── */
 
@@ -88,12 +73,12 @@ function distM(lat1: number, lng1: number, lat2: number, lng2: number): number {
 }
 
 function heatTooltip(b: BuildingSummary): string {
-  const lines: string[] = [b.name];
+  const lines: string[] = [escapeHtml(b.name)];
   if (b.happeningNowCount > 0) {
     lines.push(`<span class="tooltip-heat">${b.happeningNowCount} happening now</span>`);
   } else if (b.nextEventStartsAt) {
     const dist = formatDistanceToNow(new Date(b.nextEventStartsAt), { addSuffix: false });
-    lines.push(`<span class="tooltip-heat">Next in ${dist}</span>`);
+    lines.push(`<span class="tooltip-heat">Next in ${escapeHtml(dist)}</span>`);
   } else if (b.eventCount > 0) {
     lines.push(`<span class="tooltip-heat">${b.eventCount} upcoming</span>`);
   }
@@ -107,10 +92,11 @@ function heatTooltip(b: BuildingSummary): string {
 
 type MapPanelProps = {
   initialBuildings: BuildingSummary[];
-  categories: string[];
+  categories?: string[];
+  initialPeriod?: Period;
 };
 
-export function MapPanel({ initialBuildings, categories }: MapPanelProps) {
+export function MapPanel({ initialBuildings, initialPeriod }: MapPanelProps) {
   const mapRef = useRef<unknown>(null);
   const mapNodeRef = useRef<HTMLDivElement | null>(null);
   const selectedRef = useRef<{ layer: unknown; building: BuildingSummary | null }>({ layer: null, building: null });
@@ -175,7 +161,7 @@ export function MapPanel({ initialBuildings, categories }: MapPanelProps) {
       for (const event of payload.items) {
         const start = new Date(event.startTime);
         const end = event.endTime ? new Date(event.endTime) : null;
-        if (start <= nowTime && (!end || end >= nowTime)) {
+        if (isEventHappeningNow(start, end, nowTime)) {
           now.push(event);
         } else if (start > nowTime) {
           upcoming.push(event);
@@ -197,10 +183,6 @@ export function MapPanel({ initialBuildings, categories }: MapPanelProps) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeCategory]);
-
-  const handleCategoryToggle = useCallback((cat: string) => {
-    setActiveCategory((prev) => (prev === cat ? null : cat));
-  }, []);
 
   const resetSelectedStyle = useCallback(() => {
     if (selectedRef.current.layer && selectedRef.current.building) {
@@ -272,6 +254,9 @@ export function MapPanel({ initialBuildings, categories }: MapPanelProps) {
         zoom: 16,
         zoomControl: false,
       });
+      // Register immediately so Strict Mode unmount during async GeoJSON fetch cleans up cleanly
+      localMap = map;
+      mapRef.current = map;
 
       L.control.zoom({ position: "bottomright" }).addTo(map);
 
@@ -289,8 +274,16 @@ export function MapPanel({ initialBuildings, categories }: MapPanelProps) {
         if (res.ok) geojson = (await res.json()) as GeoJSONCollection;
       } catch { /* ignore */ }
 
+      if (cancelled) {
+        if (localMap === map) {
+          map.remove();
+          localMap = null;
+          if (mapRef.current === map) mapRef.current = null;
+        }
+        return;
+      }
+
       if (!geojson) {
-        mapRef.current = map;
         return;
       }
 
@@ -371,7 +364,6 @@ export function MapPanel({ initialBuildings, categories }: MapPanelProps) {
         onEachFeature: (feature, layer) => {
           const idx = geojson!.features.indexOf(feature as GeoJSONFeature);
           const matched = buildingIndex.get(idx);
-          const osmName = (feature as GeoJSONFeature).properties.n;
           const path = layer as unknown as { _path?: SVGPathElement; setStyle: (s: Record<string, unknown>) => void };
 
           // Tooltip for all buildings
@@ -459,27 +451,21 @@ export function MapPanel({ initialBuildings, categories }: MapPanelProps) {
           closeOverlay();
         }
       });
-
-      localMap = map;
-      mapRef.current = map;
     });
 
     return () => {
       cancelled = true;
-      // Use localMap as fallback — if the promise resolved but mapRef
-      // wasn't set yet (unlikely but possible), we still clean up.
       const mapToRemove = mapRef.current ?? localMap;
       if (mapToRemove) {
         (mapToRemove as { remove: () => void }).remove();
         mapRef.current = null;
         localMap = null;
       }
-      // Cancel any pending fetch
       if (abortRef.current) {
         abortRef.current.abort();
       }
     };
-  }, [initialBuildings, selectBuilding, closeOverlay]);
+  }, [initialBuildings, selectBuilding, closeOverlay, resetSelectedStyle]);
 
   return (
     <>
@@ -617,14 +603,10 @@ export function MapPanel({ initialBuildings, categories }: MapPanelProps) {
                     </div>
                   </div>
 
-                  {filteredUpcoming.length > 8 && (
-                    <Link href={`/building/${state.building.id}`} className="view-all-link">
-                      View all {filteredUpcoming.length} events &rarr;
-                    </Link>
-                  )}
-
                   <Link href={`/building/${state.building.id}`} className="view-all-link">
-                    Full details &rarr;
+                    {filteredUpcoming.length > 8
+                      ? `View all ${filteredUpcoming.length} events →`
+                      : "Full details →"}
                   </Link>
                 </>
               )}
@@ -634,7 +616,7 @@ export function MapPanel({ initialBuildings, categories }: MapPanelProps) {
       </div>
       <ChatWidget />
       <NewscastPlayer />
-      <RadioPlayer />
+      <RadioPlayer initialPeriod={initialPeriod} />
     </>
   );
 }

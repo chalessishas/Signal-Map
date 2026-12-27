@@ -1,4 +1,5 @@
 // src/app/radio-dashboard/page.tsx
+import { unstable_cache } from "next/cache";
 import {
   PERIOD_CONFIG,
   type Period,
@@ -6,6 +7,7 @@ import {
   generateAnnouncementText,
 } from "@/lib/radio";
 import { prisma } from "@/lib/prisma";
+import { CAMPUS_TIMEZONE } from "@/lib/time";
 import manifest from "../../../public/radio/manifest.json";
 import { RadioPlayer } from "@/components/radio-player";
 
@@ -49,44 +51,60 @@ function buildPeriodTimeline(tracks: Track[], announcementInterval: number) {
   return items;
 }
 
+// Cache sample announcement previews for 10 minutes so dashboard loads do not
+// fire 4 uncached DeepSeek calls on every request.
+const getCachedDashboardPreviews = unstable_cache(
+  async (): Promise<Record<Period, string>> => {
+    const now = new Date();
+    const threeHoursLater = new Date(now.getTime() + 3 * 60 * 60 * 1000);
+    let eventsDescription = "";
+
+    try {
+      const events = await prisma.event.findMany({
+        where: { status: "ACTIVE", startTime: { gte: now, lte: threeHoursLater } },
+        orderBy: { startTime: "asc" },
+        take: 3,
+        include: { building: { select: { name: true } } },
+      });
+      if (events.length > 0) {
+        eventsDescription = events
+          .map((e) => {
+            const loc = e.building?.name ?? "campus";
+            const time = new Intl.DateTimeFormat("en-US", {
+              timeZone: CAMPUS_TIMEZONE,
+              hour: "numeric",
+              minute: "2-digit",
+              hour12: true,
+            }).format(e.startTime);
+            return `"${e.title}" at ${loc} (${time})`;
+          })
+          .join("; ");
+      }
+    } catch {
+      // Skip events fetch failure
+    }
+
+    const entries = await Promise.all(
+      PERIOD_ORDER.map(async (period) => {
+        try {
+          const text = await generateAnnouncementText(period, eventsDescription);
+          return [period, text] as const;
+        } catch {
+          return [period, "(unavailable)"] as const;
+        }
+      }),
+    );
+
+    return Object.fromEntries(entries) as Record<Period, string>;
+  },
+  ["radio-dashboard-previews"],
+  { revalidate: 600, tags: ["radio-announce"] },
+);
+
 export default async function RadioDashboard() {
   const currentPeriod = getCurrentPeriod();
   const m = manifest as Manifest;
-
-  // Generate announcement previews by calling the function directly (no HTTP self-fetch)
-  const previews: Record<string, string> = {};
-  for (const period of PERIOD_ORDER) {
-    try {
-      const now = new Date();
-      const threeHoursLater = new Date(now.getTime() + 3 * 60 * 60 * 1000);
-      let eventsDescription = "";
-      try {
-        const events = await prisma.event.findMany({
-          where: { status: "ACTIVE", startTime: { gte: now, lte: threeHoursLater } },
-          orderBy: { startTime: "asc" },
-          take: 3,
-          include: { building: { select: { name: true } } },
-        });
-        if (events.length > 0) {
-          eventsDescription = events
-            .map((e) => {
-              const loc = e.building?.name ?? "campus";
-              const time = new Intl.DateTimeFormat("en-US", {
-                timeZone: "America/New_York",
-                hour: "numeric",
-                minute: "2-digit",
-                hour12: true,
-              }).format(e.startTime);
-              return `"${e.title}" at ${loc} (${time})`;
-            })
-            .join("; ");
-        }
-      } catch { /* skip events fetch failure */ }
-      previews[period] = await generateAnnouncementText(period as Period, eventsDescription);
-    } catch {
-      previews[period] = "(unavailable)";
-    }
-  }
+  const previews = await getCachedDashboardPreviews();
 
   // Build full-day timeline
   const totalHours = 24;
@@ -112,7 +130,7 @@ export default async function RadioDashboard() {
       {/* Live Player */}
       <section className="rd-section rd-player-section">
         <h2>Live Player</h2>
-        <RadioPlayer />
+        <RadioPlayer initialPeriod={currentPeriod} />
       </section>
 
       {/* Full-Day Timeline */}

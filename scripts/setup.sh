@@ -14,15 +14,17 @@ npm install
 if [ ! -f .env ]; then
   cp .env.example .env
   echo "▸ Created .env from .env.example"
+  echo "  Please fill in DATABASE_URL (Supabase Session Pooler, port 5432) in .env and re-run."
+  exit 1
 else
-  echo "▸ .env already exists, skipping"
+  echo "▸ .env already exists"
 fi
 
 # Database
-echo "▸ Running database migrations..."
-npx prisma migrate dev --name init 2>/dev/null || npx prisma migrate dev
+echo "▸ Syncing Prisma schema to PostgreSQL..."
+npx prisma db push
 
-echo "▸ Seeding 86 UNC buildings..."
+echo "▸ Seeding 171 UNC buildings and 5 event sources..."
 npx prisma db seed
 
 # Ingest real events

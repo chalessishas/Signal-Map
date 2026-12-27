@@ -2,6 +2,9 @@ node_modules
 .next
 .env
 .env.local
+.env.*.local
 prisma/dev.db
+*.tsbuildinfo
+coverage
 .DS_Store
 .vercel

@@ -1,12 +1,20 @@
 // src/lib/newscast.ts
 // Campus morning briefing: RSS news + weather + today's events → AI script → TTS
 
+import { isSafeHttpUrl } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { generateAnnouncementText } from "@/lib/radio";
+import { decodeDashScopeSseAudio } from "@/lib/radio";
+import {
+  CAMPUS_TIMEZONE,
+  DEFAULT_EVENT_DURATION_MS,
+  formatEasternDateTime,
+  getEasternDateUtcMidnight,
+  getEndOfEasternDay,
+} from "@/lib/time";
 
 // ── RSS Sources ──
 
-type NewsItem = { title: string; url: string; source: string; summary?: string };
+export type NewsItem = { title: string; url: string; source: string; summary?: string };
 
 const RSS_FEEDS = [
   {
@@ -23,19 +31,56 @@ const RSS_FEEDS = [
   },
 ];
 
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  ndash: "–",
+  mdash: "—",
+  lsquo: "‘",
+  rsquo: "’",
+  ldquo: "“",
+  rdquo: "”",
+  hellip: "…",
+};
+
+/** Decode named and numeric HTML entities commonly found in RSS feeds. */
+export function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#(\d+);/g, (_, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&([a-z]+);/gi, (match, name: string) => NAMED_ENTITIES[name.toLowerCase()] ?? match);
+}
+
 /** Parse RSS XML into news items. Lightweight, no external dependency. */
-function parseRssItems(xml: string, sourceName: string, limit: number): NewsItem[] {
+export function parseRssItems(xml: string, sourceName: string, limit: number): NewsItem[] {
   const items: NewsItem[] = [];
-  const itemRegex = /<item>([\s\S]*?)<\/item>/g;
-  let match;
+  const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let match: RegExpExecArray | null;
   while ((match = itemRegex.exec(xml)) !== null && items.length < limit) {
     const block = match[1];
-    const title = block.match(/<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?<\/title>/)?.[1]?.trim() ?? "";
-    const link = block.match(/<link>(.*?)<\/link>/)?.[1]?.trim() ?? "";
-    const desc = block.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/)?.[1]?.trim() ?? "";
-    // Strip HTML tags from description
-    const summary = desc.replace(/<[^>]+>/g, "").slice(0, 200);
-    if (title) items.push({ title, url: link, source: sourceName, summary });
+    const rawTitle = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i)?.[1]?.trim() ?? "";
+    const rawLink = block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i)?.[1]?.trim() ?? "";
+    const rawDesc = block.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i)?.[1]?.trim() ?? "";
+
+    const title = decodeHtmlEntities(rawTitle).replace(/\s+/g, " ").trim();
+    const candidateLink = decodeHtmlEntities(rawLink).trim();
+    const url = isSafeHttpUrl(candidateLink) ? candidateLink : "";
+    const summary = decodeHtmlEntities(rawDesc.replace(/<[^>]+>/g, " "))
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 200);
+
+    if (title) items.push({ title, url, source: sourceName, summary });
   }
   return items;
 }
@@ -54,7 +99,7 @@ export async function fetchNews(): Promise<NewsItem[]> {
       });
       if (!res.ok) continue;
       const xml = await res.text();
-      // DTH via Google News: take top 5, others: top 3
+      // Daily Tar Heel: take top 5, others: top 3
       const limit = feed.name === "Daily Tar Heel" ? 5 : 3;
       allItems.push(...parseRssItems(xml, feed.name, limit));
     } catch {
@@ -67,7 +112,7 @@ export async function fetchNews(): Promise<NewsItem[]> {
 
 // ── Weather ──
 
-type Weather = { temp: number; condition: string; high: number; low: number };
+export type Weather = { temp: number; condition: string; high: number; low: number };
 
 export async function fetchWeather(): Promise<Weather | null> {
   try {
@@ -98,13 +143,17 @@ export async function fetchWeather(): Promise<Weather | null> {
 
 async function fetchTodayEvents(): Promise<string> {
   const now = new Date();
-  const endOfDay = new Date(now);
-  endOfDay.setHours(23, 59, 59, 999);
+  const endOfTodayET = getEndOfEasternDay(now);
+  const nullEndCutoff = new Date(now.getTime() - DEFAULT_EVENT_DURATION_MS);
 
   const events = await prisma.event.findMany({
     where: {
       status: "ACTIVE",
-      startTime: { gte: now, lte: endOfDay },
+      startTime: { lte: endOfTodayET },
+      OR: [
+        { endTime: { gte: now } },
+        { endTime: null, startTime: { gte: nullEndCutoff } },
+      ],
     },
     orderBy: { startTime: "asc" },
     take: 5,
@@ -116,12 +165,7 @@ async function fetchTodayEvents(): Promise<string> {
   return events
     .map((e) => {
       const loc = e.building?.name ?? e.locationText ?? "campus";
-      const time = new Intl.DateTimeFormat("en-US", {
-        timeZone: "America/New_York",
-        hour: "numeric",
-        minute: "2-digit",
-        hour12: true,
-      }).format(e.startTime);
+      const time = formatEasternDateTime(e.startTime, "time");
       return `"${e.title}" at ${loc} (${time})`;
     })
     .join("; ");
@@ -138,7 +182,7 @@ export async function generateNewscastScript(
   if (!apiKey) throw new Error("DEEPSEEK_API_KEY not set");
 
   const dateStr = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
+    timeZone: CAMPUS_TIMEZONE,
     weekday: "long",
     month: "long",
     day: "numeric",
@@ -188,16 +232,90 @@ Keep total length under 400 words. Speak in English only.`,
       max_tokens: 600,
       temperature: 0.8,
     }),
+    signal: AbortSignal.timeout(25_000),
   });
 
   if (!res.ok) throw new Error(`DeepSeek API error: ${res.status}`);
-  const data = await res.json();
-  return data.choices[0].message.content.trim();
+  const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const content = data.choices?.[0]?.message?.content?.trim();
+  if (!content) throw new Error("DeepSeek API returned empty script");
+  return content;
 }
 
 // ── Long-form TTS (split into chunks, synthesize each, concatenate PCM) ──
 
-/** Synthesize a single chunk (<500 chars) via DashScope. Returns raw PCM Int16 samples. */
+export type PcmAudioFormat = {
+  sampleRate: number;
+  numChannels: number;
+  bitsPerSample: number;
+};
+
+const DEFAULT_PCM_FORMAT: PcmAudioFormat = {
+  sampleRate: 16000,
+  numChannels: 1,
+  bitsPerSample: 16,
+};
+
+/**
+ * Inspect a synthesized chunk buffer: if it starts with a standard 44-byte RIFF/WAVE
+ * header, extract the actual PCM format and strip the header; otherwise treat it as raw PCM.
+ */
+export function extractPcmAndFormat(audio: Buffer): { pcm: Buffer; format: PcmAudioFormat } {
+  if (
+    audio.length >= 44 &&
+    audio.subarray(0, 4).toString("ascii") === "RIFF" &&
+    audio.subarray(8, 12).toString("ascii") === "WAVE"
+  ) {
+    const numChannels = audio.readUInt16LE(22) || DEFAULT_PCM_FORMAT.numChannels;
+    const sampleRate = audio.readUInt32LE(24) || DEFAULT_PCM_FORMAT.sampleRate;
+    const bitsPerSample = audio.readUInt16LE(34) || DEFAULT_PCM_FORMAT.bitsPerSample;
+    return {
+      pcm: audio.subarray(44),
+      format: { sampleRate, numChannels, bitsPerSample },
+    };
+  }
+  return { pcm: audio, format: DEFAULT_PCM_FORMAT };
+}
+
+/** Combine synthesized chunk buffers into a single valid WAV file and compute its duration. */
+export function buildWavFromPcmChunks(
+  rawChunks: Buffer[],
+): { wav: Buffer; durationSec: number; format: PcmAudioFormat } {
+  let detectedFormat = DEFAULT_PCM_FORMAT;
+  const pcmBuffers: Buffer[] = [];
+
+  for (let i = 0; i < rawChunks.length; i++) {
+    const { pcm, format } = extractPcmAndFormat(rawChunks[i]);
+    if (i === 0) detectedFormat = format;
+    pcmBuffers.push(pcm);
+  }
+
+  const pcmData = Buffer.concat(pcmBuffers);
+  const { sampleRate, numChannels, bitsPerSample } = detectedFormat;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = pcmData.length;
+  const header = Buffer.alloc(44);
+
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(dataSize, 40);
+
+  const durationSec = byteRate > 0 ? Math.round(dataSize / byteRate) : 0;
+  return { wav: Buffer.concat([header, pcmData]), durationSec, format: detectedFormat };
+}
+
+/** Synthesize a single chunk (<500 chars) via DashScope. Returns raw chunk buffer (with WAV header if present). */
 async function ttsChunk(text: string): Promise<Buffer> {
   const apiKey = process.env.DASHSCOPE_API_KEY;
   if (!apiKey) throw new Error("DASHSCOPE_API_KEY not set");
@@ -215,33 +333,41 @@ async function ttsChunk(text: string): Promise<Buffer> {
         model: "qwen3-tts-flash",
         input: { text, voice: "Ethan", language_type: "English" },
       }),
+      signal: AbortSignal.timeout(30_000),
     },
   );
 
   if (!res.ok) throw new Error(`DashScope TTS error: ${res.status}`);
 
   const body = await res.text();
-  const dataLines = body.split("\n").filter((l) => l.startsWith("data:"));
-
-  // Decode each SSE chunk separately then concat raw bytes
-  const buffers: Buffer[] = [];
-  for (const line of dataLines) {
-    const parsed = JSON.parse(line.slice(5));
-    if (parsed.code) throw new Error(`DashScope TTS: ${parsed.code} ${parsed.message}`);
-    const b64 = parsed.output?.audio?.data;
-    if (b64) buffers.push(Buffer.from(b64, "base64"));
-  }
-
-  if (buffers.length === 0) throw new Error("DashScope TTS: no audio data");
-
-  // First buffer has WAV header (44 bytes), rest are raw PCM
-  const combined = Buffer.concat(buffers);
-  return combined.subarray(44); // strip WAV header, return raw PCM
+  return decodeDashScopeSseAudio(body);
 }
 
-/** Split text into ~450-char chunks at sentence boundaries. */
-function splitIntoChunks(text: string, maxLen = 450): string[] {
-  const sentences = text.split(/(?<=[.!?])\s+/);
+/** Split an oversized sentence at word boundaries so every piece fits within maxLen. */
+function splitOversizedSegment(segment: string, maxLen: number): string[] {
+  const pieces: string[] = [];
+  let remaining = segment.trim();
+
+  while (remaining.length > maxLen) {
+    let cut = remaining.lastIndexOf(" ", maxLen);
+    if (cut <= 0) cut = maxLen;
+    pieces.push(remaining.slice(0, cut).trim());
+    remaining = remaining.slice(cut).trim();
+  }
+
+  if (remaining) pieces.push(remaining);
+  return pieces;
+}
+
+/** Split text into ~450-char chunks at sentence boundaries (guaranteeing each chunk <= maxLen). */
+export function splitIntoChunks(text: string, maxLen = 450): string[] {
+  const normalized = text.trim();
+  if (!normalized) return [];
+
+  const sentences = normalized.split(/(?<=[.!?])\s+/).flatMap((s) =>
+    s.length > maxLen ? splitOversizedSegment(s, maxLen) : [s],
+  );
+
   const chunks: string[] = [];
   let current = "";
 
@@ -257,55 +383,49 @@ function splitIntoChunks(text: string, maxLen = 450): string[] {
   return chunks;
 }
 
-/** Synthesize long text by chunking → TTS each → concatenate PCM → WAV. */
-export async function synthesizeLongSpeech(text: string): Promise<string> {
+/** Synthesize long text by chunking → TTS each → concatenate PCM → WAV + duration. */
+export async function synthesizeLongSpeechWithMeta(
+  text: string,
+): Promise<{ audioBase64: string; durationSec: number }> {
   const chunks = splitIntoChunks(text);
-  const pcmBuffers: Buffer[] = [];
-
-  for (const chunk of chunks) {
-    const pcm = await ttsChunk(chunk);
-    pcmBuffers.push(pcm);
+  if (chunks.length === 0) {
+    throw new Error("Cannot synthesize empty newscast script");
   }
 
-  const pcmData = Buffer.concat(pcmBuffers);
+  const rawChunks: Buffer[] = [];
+  for (const chunk of chunks) {
+    rawChunks.push(await ttsChunk(chunk));
+  }
 
-  // Build WAV header (16-bit PCM, mono, 16kHz)
-  const sampleRate = 16000;
-  const numChannels = 1;
-  const bitsPerSample = 16;
-  const dataSize = pcmData.length;
-  const header = Buffer.alloc(44);
+  const { wav, durationSec } = buildWavFromPcmChunks(rawChunks);
+  return { audioBase64: wav.toString("base64"), durationSec };
+}
 
-  header.write("RIFF", 0);
-  header.writeUInt32LE(36 + dataSize, 4);
-  header.write("WAVE", 8);
-  header.write("fmt ", 12);
-  header.writeUInt32LE(16, 16);           // fmt chunk size
-  header.writeUInt16LE(1, 20);            // PCM format
-  header.writeUInt16LE(numChannels, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * numChannels * bitsPerSample / 8, 28);
-  header.writeUInt16LE(numChannels * bitsPerSample / 8, 32);
-  header.writeUInt16LE(bitsPerSample, 34);
-  header.write("data", 36);
-  header.writeUInt32LE(dataSize, 40);
-
-  const wav = Buffer.concat([header, pcmData]);
-  return wav.toString("base64");
+/** Synthesize long text by chunking → TTS each → concatenate PCM → base64 WAV. */
+export async function synthesizeLongSpeech(text: string): Promise<string> {
+  const { audioBase64 } = await synthesizeLongSpeechWithMeta(text);
+  return audioBase64;
 }
 
 // ── Full Pipeline ──
 
 export async function generateTodayNewscast(): Promise<{
-  episode: { id: string; date: Date; title: string; script: string; audioBase64: string | null };
+  episode: {
+    id: string;
+    date: Date;
+    title: string;
+    script: string;
+    audioBase64: string | null;
+    durationSec: number | null;
+  };
   isNew: boolean;
 }> {
-  // Check if today's episode already exists
-  const todayMidnight = new Date();
-  todayMidnight.setHours(0, 0, 0, 0);
+  // Store one episode per America/New_York calendar day (normalized as YYYY-MM-DDT00:00:00.000Z)
+  const now = new Date();
+  const todayKeyDate = getEasternDateUtcMidnight(now);
 
   const existing = await prisma.newscastEpisode.findUnique({
-    where: { date: todayMidnight },
+    where: { date: todayKeyDate },
   });
 
   if (existing) {
@@ -322,28 +442,32 @@ export async function generateTodayNewscast(): Promise<{
   const script = await generateNewscastScript(news, weather, eventsDesc);
 
   const dateStr = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
+    timeZone: CAMPUS_TIMEZONE,
     month: "short",
     day: "numeric",
     year: "numeric",
-  }).format(new Date());
+  }).format(now);
 
   const title = `Tar Heel Morning Brief — ${dateStr}`;
 
   // TTS
   let audioBase64: string | null = null;
+  let durationSec: number | null = null;
   try {
-    audioBase64 = await synthesizeLongSpeech(script);
+    const synthesized = await synthesizeLongSpeechWithMeta(script);
+    audioBase64 = synthesized.audioBase64;
+    durationSec = synthesized.durationSec;
   } catch (err) {
     console.error("Newscast TTS failed:", err);
   }
 
   const episode = await prisma.newscastEpisode.create({
     data: {
-      date: todayMidnight,
+      date: todayKeyDate,
       title,
       script,
       audioBase64,
+      durationSec,
       sources: JSON.stringify(news.map((n) => ({ title: n.title, url: n.url, source: n.source }))),
       weather: weather ? JSON.stringify(weather) : null,
     },

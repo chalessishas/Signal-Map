@@ -26,7 +26,7 @@ function isOnCampus(lat: number, lng: number): boolean {
   return lat >= 35.895 && lat <= 35.925 && lng >= -79.070 && lng <= -79.010;
 }
 
-function normalizeEvent(item: UnknownRecord): ParsedEvent[] {
+export function normalizeUncCalendarEvent(item: UnknownRecord): ParsedEvent[] {
   const event = item.event as UnknownRecord | undefined;
   if (!event) return [];
 
@@ -145,6 +145,7 @@ export async function parseUncCalendar(url: string): Promise<ParsedEvent[]> {
       const response = await fetch(apiUrl, {
         headers: { "User-Agent": "SignalMapBot/1.0" },
         cache: "no-store",
+        signal: AbortSignal.timeout(15_000),
       });
 
       if (!response.ok) {
@@ -158,7 +159,7 @@ export async function parseUncCalendar(url: string): Promise<ParsedEvent[]> {
       if (!events || events.length === 0) break;
 
       for (const item of events) {
-        const parsed = normalizeEvent(item);
+        const parsed = normalizeUncCalendarEvent(item);
         allEvents.push(...parsed);
       }
 

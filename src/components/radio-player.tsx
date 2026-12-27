@@ -16,8 +16,8 @@ const PERIOD_ICONS: Record<Period, string> = {
   night: "\u{1F319}",
 };
 
-export function RadioPlayer() {
-  const [period, setPeriod] = useState<Period>(getCurrentPeriod);
+export function RadioPlayer({ initialPeriod }: { initialPeriod?: Period } = {}) {
+  const [period, setPeriod] = useState<Period>(() => initialPeriod ?? getCurrentPeriod());
   const [isPlaying, setIsPlaying] = useState(false);
   const [volume, setVolume] = useState(0.5);
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
@@ -29,6 +29,8 @@ export function RadioPlayer() {
   const queueRef = useRef<Track[]>([]);
   const queueIndexRef = useRef(0);
   const tracksSinceAnnounceRef = useRef(0);
+  const pendingPeriodReloadRef = useRef<Period | null>(null);
+  const prevPeriodRef = useRef<Period>(period);
   const playNextRef = useRef<() => void>(() => {});
   const playNextTrackRef = useRef<() => void>(() => {});
 
@@ -39,7 +41,10 @@ export function RadioPlayer() {
       audioRef.current.volume = volume;
     }
     return () => {
-      audioRef.current?.pause();
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.onended = null;
+      }
     };
   }, []);
 
@@ -60,6 +65,7 @@ export function RadioPlayer() {
   async function fetchPlaylist(p: Period) {
     try {
       const res = await fetch(`/api/radio/playlist?period=${p}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       queueRef.current = data.tracks ?? [];
       queueIndexRef.current = 0;
@@ -70,11 +76,34 @@ export function RadioPlayer() {
     }
   }
 
+  // Record genuine period transitions so the playlist reloads cleanly after the current track
+  // without interfering with normal track-to-track playback or DJ announcements.
+  useEffect(() => {
+    if (prevPeriodRef.current !== period) {
+      prevPeriodRef.current = period;
+      if (isPlaying) {
+        pendingPeriodReloadRef.current = period;
+      } else {
+        queueRef.current = [];
+        queueIndexRef.current = 0;
+      }
+    }
+  }, [period, isPlaying]);
+
   // Keep refs in sync with current period so onended handlers never go stale
   useEffect(() => {
     playNextRef.current = async () => {
       const audio = audioRef.current;
       if (!audio) return;
+
+      // If the time-of-day period rolled over while a track was playing, load the new playlist now.
+      if (pendingPeriodReloadRef.current) {
+        const nextPeriod = pendingPeriodReloadRef.current;
+        pendingPeriodReloadRef.current = null;
+        await fetchPlaylist(nextPeriod);
+        playNextTrackRef.current();
+        return;
+      }
 
       const config = PERIOD_CONFIG[period];
 
@@ -82,19 +111,21 @@ export function RadioPlayer() {
         tracksSinceAnnounceRef.current = 0;
         try {
           const res = await fetch(`/api/radio/announce?period=${period}`);
-          const data = await res.json();
-          if (data.audio) {
-            setAnnouncementText(data.text);
-            audio.src = `data:audio/wav;base64,${data.audio}`;
-            audio.onended = () => {
-              setAnnouncementText(null);
-              playNextTrackRef.current();
-            };
-            await audio.play();
-            return;
-          } else if (data.text) {
-            setAnnouncementText(data.text);
-            setTimeout(() => setAnnouncementText(null), 5000);
+          if (res.ok) {
+            const data = await res.json();
+            if (data.audio) {
+              setAnnouncementText(data.text);
+              audio.src = `data:audio/wav;base64,${data.audio}`;
+              audio.onended = () => {
+                setAnnouncementText(null);
+                playNextTrackRef.current();
+              };
+              await audio.play();
+              return;
+            } else if (data.text) {
+              setAnnouncementText(data.text);
+              setTimeout(() => setAnnouncementText(null), 5000);
+            }
           }
         } catch {
           // Skip announcement on failure
@@ -106,7 +137,10 @@ export function RadioPlayer() {
 
     playNextTrackRef.current = () => {
       const audio = audioRef.current;
-      if (!audio || queueRef.current.length === 0) return;
+      if (!audio || queueRef.current.length === 0) {
+        setIsPlaying(false);
+        return;
+      }
 
       if (queueIndexRef.current >= queueRef.current.length) {
         queueIndexRef.current = 0;
@@ -118,8 +152,13 @@ export function RadioPlayer() {
 
       setCurrentTrack(track);
       audio.src = track.file;
-      audio.onended = () => playNextRef.current();
-      audio.play().catch(() => setIsPlaying(false));
+      audio.onended = () => {
+        void playNextRef.current();
+      };
+      audio
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch(() => setIsPlaying(false));
     };
   }, [period]);
 
@@ -136,29 +175,14 @@ export function RadioPlayer() {
       }
       if (queueRef.current.length > 0 && !audio.src) {
         playNextTrackRef.current();
-      } else {
-        audio.play().catch(() => {});
+      } else if (audio.src) {
+        audio
+          .play()
+          .then(() => setIsPlaying(true))
+          .catch(() => setIsPlaying(false));
       }
-      setIsPlaying(true);
     }
   }
-
-  // When period changes, reload playlist after current track ends
-  useEffect(() => {
-    if (!isPlaying) return;
-    const audio = audioRef.current;
-    if (!audio) return;
-
-    const originalOnEnded = audio.onended;
-    audio.onended = async () => {
-      await fetchPlaylist(period);
-      playNextTrackRef.current();
-    };
-
-    return () => {
-      audio.onended = originalOnEnded;
-    };
-  }, [period, isPlaying]);
 
   return (
     <div className={`radio-player${expanded ? " radio-player--expanded" : ""}`}>
@@ -170,7 +194,7 @@ export function RadioPlayer() {
           className="radio-play-btn"
           onClick={(e) => {
             e.stopPropagation();
-            handleTogglePlay();
+            void handleTogglePlay();
           }}
           aria-label={isPlaying ? "Pause radio" : "Play radio"}
         >

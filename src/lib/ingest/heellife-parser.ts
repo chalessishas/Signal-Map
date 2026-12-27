@@ -21,7 +21,7 @@ function isOnCampus(lat: number, lng: number): boolean {
   return lat >= 35.895 && lat <= 35.920 && lng >= -79.065 && lng <= -79.010;
 }
 
-function normalizeFromApi(item: UnknownRecord): ParsedEvent | null {
+export function normalizeHeelLifeEvent(item: UnknownRecord): ParsedEvent | null {
   const sourceId = asString(item.id);
   const title = asString(item.name);
   const startsOn = parseDate(item.startsOn);
@@ -102,6 +102,7 @@ export async function parseFromHtml(url: string): Promise<ParsedEvent[]> {
       const response = await fetch(apiUrl, {
         headers: { "User-Agent": "SignalMapBot/1.0" },
         cache: "no-store",
+        signal: AbortSignal.timeout(15_000),
       });
 
       if (!response.ok) break;
@@ -111,7 +112,7 @@ export async function parseFromHtml(url: string): Promise<ParsedEvent[]> {
       if (items.length === 0) break;
 
       const events = items
-        .map(normalizeFromApi)
+        .map(normalizeHeelLifeEvent)
         .filter((v): v is ParsedEvent => v !== null);
 
       allEvents.push(...events);

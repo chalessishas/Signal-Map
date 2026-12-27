@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 
 type Overview = {
   totalEvents: number;
@@ -65,20 +65,37 @@ function StatCard({ label, value, sub }: { label: string; value: string | number
 }
 
 export default function AdminDashboard() {
+  const [token, setToken] = useState<string | null>(null);
   const [stats, setStats] = useState<Stats | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [reingesting, setReingesting] = useState<string | null>(null);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const token = typeof window !== "undefined"
-    ? new URLSearchParams(window.location.search).get("token") ?? ""
-    : "";
+  // Read token on client mount only to avoid SSR hydration mismatches
+  useEffect(() => {
+    const queryToken = new URLSearchParams(window.location.search).get("token") ?? "";
+    setToken(queryToken);
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    };
+  }, []);
 
-  const fetchStats = useCallback(async () => {
-    if (!token) { setError("Missing ?token= parameter"); setLoading(false); return; }
+  const fetchStats = useCallback(async (activeToken: string) => {
+    if (!activeToken) {
+      setError("Missing ?token= parameter");
+      setLoading(false);
+      return;
+    }
     try {
-      const res = await fetch(`/api/admin/stats?token=${token}`);
-      if (!res.ok) { setError(res.status === 401 ? "Invalid token" : `Error ${res.status}`); return; }
+      const res = await fetch("/api/admin/stats", {
+        headers: { "x-admin-token": activeToken },
+      });
+      if (!res.ok) {
+        setError(res.status === 401 ? "Invalid token" : `Error ${res.status}`);
+        return;
+      }
       setStats(await res.json());
       setError(null);
     } catch (e) {
@@ -86,25 +103,65 @@ export default function AdminDashboard() {
     } finally {
       setLoading(false);
     }
-  }, [token]);
+  }, []);
 
-  useEffect(() => { fetchStats(); }, [fetchStats]);
+  useEffect(() => {
+    if (token === null) return;
+    fetchStats(token);
+  }, [token, fetchStats]);
 
   async function triggerReingest(sourceId: string) {
+    if (!token) return;
     setReingesting(sourceId);
+    setActionNotice(null);
     try {
-      await fetch(`/api/admin/re-ingest/${sourceId}?token=${token}`);
-      setTimeout(fetchStats, 2000);
+      const res = await fetch(`/api/admin/re-ingest/${encodeURIComponent(sourceId)}`, {
+        method: "POST",
+        headers: { "x-admin-token": token },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setActionNotice(`Re-ingest failed: ${data.error ?? `HTTP ${res.status}`}`);
+        return;
+      }
+      const data = await res.json();
+      setActionNotice(
+        `Re-ingested ${data.sourceName ?? sourceId}: ${data.newCount ?? 0} new, ${data.updatedCount ?? 0} updated`,
+      );
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = setTimeout(() => {
+        void fetchStats(token);
+      }, 1500);
+    } catch (e) {
+      setActionNotice(e instanceof Error ? e.message : "Re-ingest request failed");
     } finally {
       setReingesting(null);
     }
   }
 
   async function triggerFullIngest() {
+    if (!token) return;
     setReingesting("all");
+    setActionNotice(null);
     try {
-      await fetch(`/api/cron/ingest?token=${token}`);
-      setTimeout(fetchStats, 3000);
+      const res = await fetch("/api/cron/ingest", {
+        headers: { "x-admin-token": token },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setActionNotice(`Full ingest failed: ${data.error ?? `HTTP ${res.status}`}`);
+        return;
+      }
+      const data = await res.json();
+      setActionNotice(
+        `Full ingest finished: ${data.newEvents ?? 0} new, ${data.updatedEvents ?? 0} updated across ${data.sources ?? 0} sources`,
+      );
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = setTimeout(() => {
+        void fetchStats(token);
+      }, 1500);
+    } catch (e) {
+      setActionNotice(e instanceof Error ? e.message : "Full ingest request failed");
     } finally {
       setReingesting(null);
     }
@@ -122,16 +179,22 @@ export default function AdminDashboard() {
         <h1>SignalMap Admin</h1>
         <div className="admin-header-actions">
           <span className="admin-timestamp">Updated {timeAgo(stats.generatedAt)}</span>
-          <button className="admin-btn" onClick={fetchStats}>Refresh</button>
+          <button className="admin-btn" onClick={() => token && fetchStats(token)}>Refresh</button>
           <button
             className="admin-btn admin-btn-accent"
             onClick={triggerFullIngest}
-            disabled={reingesting === "all"}
+            disabled={reingesting !== null}
           >
             {reingesting === "all" ? "Ingesting..." : "Full Ingest"}
           </button>
         </div>
       </header>
+
+      {actionNotice && (
+        <p className="admin-timestamp" style={{ marginBottom: 16 }}>
+          {actionNotice}
+        </p>
+      )}
 
       {/* Overview cards */}
       <section className="admin-cards">
@@ -163,7 +226,7 @@ export default function AdminDashboard() {
                   <td>{s.lastSuccessAt ? timeAgo(s.lastSuccessAt) : "Never"}</td>
                   <td>
                     {s.lastError
-                      ? <span className="admin-badge admin-badge-error">Error</span>
+                      ? <span className="admin-badge admin-badge-error" title={s.lastError}>Error</span>
                       : <span className="admin-badge admin-badge-ok">OK</span>
                     }
                   </td>
@@ -171,7 +234,7 @@ export default function AdminDashboard() {
                     <button
                       className="admin-btn-sm"
                       onClick={() => triggerReingest(s.id)}
-                      disabled={reingesting === s.id}
+                      disabled={reingesting !== null}
                     >
                       {reingesting === s.id ? "..." : "Re-ingest"}
                     </button>

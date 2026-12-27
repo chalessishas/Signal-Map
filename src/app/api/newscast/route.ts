@@ -4,32 +4,78 @@ import { prisma } from "@/lib/prisma";
 
 export const dynamic = "force-dynamic";
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function safeJsonParse<T>(raw: string | null, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function serializeEpisode(ep: {
+  id: string;
+  date: Date;
+  title: string;
+  script: string;
+  audioBase64: string | null;
+  durationSec: number | null;
+  sources: string;
+  weather: string | null;
+  createdAt: Date;
+}) {
+  return {
+    id: ep.id,
+    date: ep.date,
+    title: ep.title,
+    script: ep.script,
+    hasAudio: !!ep.audioBase64,
+    audioBase64: ep.audioBase64,
+    durationSec: ep.durationSec,
+    sources: safeJsonParse<Array<{ title: string; url: string; source: string }>>(ep.sources, []),
+    weather: safeJsonParse<{ temp: number; condition: string; high: number; low: number } | null>(
+      ep.weather,
+      null,
+    ),
+    createdAt: ep.createdAt,
+  };
+}
+
 export async function GET(req: NextRequest) {
   const dateParam = req.nextUrl.searchParams.get("date"); // YYYY-MM-DD
-  const limit = Math.min(parseInt(req.nextUrl.searchParams.get("limit") ?? "1"), 7);
+  const rawLimit = req.nextUrl.searchParams.get("limit");
+  const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 1;
+  const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(parsedLimit, 7)) : 1;
 
-  if (dateParam) {
-    // Fetch specific date
-    const target = new Date(dateParam + "T00:00:00.000Z");
+  if (dateParam !== null) {
+    if (!ISO_DATE_RE.test(dateParam)) {
+      return NextResponse.json({ error: "Invalid date format (expected YYYY-MM-DD)" }, { status: 400 });
+    }
+    const target = new Date(`${dateParam}T00:00:00.000Z`);
+    if (Number.isNaN(target.getTime()) || target.toISOString().slice(0, 10) !== dateParam) {
+      return NextResponse.json({ error: "Invalid calendar date" }, { status: 400 });
+    }
+
     const episode = await prisma.newscastEpisode.findUnique({
       where: { date: target },
+      select: {
+        id: true,
+        date: true,
+        title: true,
+        script: true,
+        audioBase64: true,
+        durationSec: true,
+        sources: true,
+        weather: true,
+        createdAt: true,
+      },
     });
     if (!episode) {
       return NextResponse.json({ episode: null });
     }
-    return NextResponse.json({
-      episode: {
-        id: episode.id,
-        date: episode.date,
-        title: episode.title,
-        script: episode.script,
-        hasAudio: !!episode.audioBase64,
-        audioBase64: episode.audioBase64,
-        sources: JSON.parse(episode.sources),
-        weather: episode.weather ? JSON.parse(episode.weather) : null,
-        createdAt: episode.createdAt,
-      },
-    });
+    return NextResponse.json({ episode: serializeEpisode(episode) });
   }
 
   // Fetch most recent episodes
@@ -42,6 +88,7 @@ export async function GET(req: NextRequest) {
       title: true,
       script: true,
       audioBase64: true,
+      durationSec: true,
       sources: true,
       weather: true,
       createdAt: true,
@@ -49,16 +96,6 @@ export async function GET(req: NextRequest) {
   });
 
   return NextResponse.json({
-    episodes: episodes.map((ep) => ({
-      id: ep.id,
-      date: ep.date,
-      title: ep.title,
-      script: ep.script,
-      hasAudio: !!ep.audioBase64,
-      audioBase64: ep.audioBase64,
-      sources: JSON.parse(ep.sources),
-      weather: ep.weather ? JSON.parse(ep.weather) : null,
-      createdAt: ep.createdAt,
-    })),
+    episodes: episodes.map(serializeEpisode),
   });
 }

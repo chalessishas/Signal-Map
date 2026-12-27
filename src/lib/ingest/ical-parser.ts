@@ -4,8 +4,9 @@
  * Used for UNC Libraries and UNC Athletics feeds.
  */
 import type { ParsedEvent } from "@/lib/ingest/types";
+import { CAMPUS_TIMEZONE, zonedWallTimeToUtc } from "@/lib/time";
 
-type VEvent = {
+export type VEvent = {
   uid?: string;
   summary?: string;
   description?: string;
@@ -18,105 +19,114 @@ type VEvent = {
   geo?: string;
 };
 
-function unfoldLines(raw: string): string {
-  // iCal "folding": a long line is split by CRLF + space/tab
+export function unfoldLines(raw: string): string {
+  // iCal "folding": a long line is split by CRLF/LF + space/tab
   return raw.replace(/\r?\n[ \t]/g, "");
 }
 
-function unescapeIcal(value: string): string {
+export function unescapeIcal(value: string): string {
   return value
-    .replace(/\\n/g, "\n")
+    .replace(/\\n/gi, "\n")
     .replace(/\\,/g, ",")
     .replace(/\\;/g, ";")
     .replace(/\\\\/g, "\\")
     .trim();
 }
 
-/**
- * Mapping of common IANA timezone names to UTC offset in minutes.
- * UNC is in Eastern Time, so we handle US timezones explicitly.
- */
-const TZ_OFFSETS: Record<string, number> = {
-  "America/New_York": -5 * 60,
-  "America/Chicago": -6 * 60,
-  "America/Denver": -7 * 60,
-  "America/Los_Angeles": -8 * 60,
-  "US/Eastern": -5 * 60,
-  "US/Central": -6 * 60,
-  "US/Mountain": -7 * 60,
-  "US/Pacific": -8 * 60,
+/** Map legacy/Windows/lowercase timezone labels to canonical IANA identifiers. */
+const TZID_ALIASES: Record<string, string> = {
+  "america/new_york": "America/New_York",
+  "us/eastern": "America/New_York",
+  "eastern standard time": "America/New_York",
+  "est": "America/New_York",
+  "edt": "America/New_York",
+  "america/chicago": "America/Chicago",
+  "us/central": "America/Chicago",
+  "central standard time": "America/Chicago",
+  "america/denver": "America/Denver",
+  "us/mountain": "America/Denver",
+  "mountain standard time": "America/Denver",
+  "america/los_angeles": "America/Los_Angeles",
+  "us/pacific": "America/Los_Angeles",
+  "pacific standard time": "America/Los_Angeles",
+  "utc": "UTC",
+  "etc/utc": "UTC",
 };
 
-/** Check if a date falls in US Eastern Daylight Time (rough approximation) */
-function isEDT(date: Date): boolean {
-  const year = date.getUTCFullYear();
-  // DST: second Sunday of March to first Sunday of November
-  const marchSecondSunday = new Date(Date.UTC(year, 2, 8));
-  marchSecondSunday.setUTCDate(8 + (7 - marchSecondSunday.getUTCDay()) % 7);
-  const novFirstSunday = new Date(Date.UTC(year, 10, 1));
-  novFirstSunday.setUTCDate(1 + (7 - novFirstSunday.getUTCDay()) % 7);
-  return date >= marchSecondSunday && date < novFirstSunday;
+function resolveTimeZone(rawTzid: string | undefined): string {
+  if (!rawTzid) return CAMPUS_TIMEZONE;
+  const cleaned = rawTzid.replace(/^["']|["']$/g, "").trim();
+  const aliased = TZID_ALIASES[cleaned.toLowerCase()];
+  if (aliased) return aliased;
+
+  // Verify the runtime's Intl database accepts the timezone; otherwise fall back to campus ET.
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: cleaned });
+    return cleaned;
+  } catch {
+    return CAMPUS_TIMEZONE;
+  }
 }
 
-function parseIcalDate(value: string): Date | undefined {
+export function parseIcalDate(value: string): Date | undefined {
   // Formats: 20260301T190000Z, 20260301T190000, 20260301, TZID=...:20260301T190000
-  let cleaned = value;
+  let cleaned = value.trim();
   let tzid: string | undefined;
 
-  // Extract TZID prefix if present
-  const tzidMatch = cleaned.match(/^TZID=([^:]+):(.+)$/);
+  // Extract TZID prefix case-insensitively while preserving timezone value
+  const tzidMatch = cleaned.match(/^TZID=([^:]+):(.+)$/i);
   if (tzidMatch) {
     tzid = tzidMatch[1];
-    cleaned = tzidMatch[2];
+    cleaned = tzidMatch[2].trim();
   }
 
-  // VALUE=DATE:20260301
-  const valueDateMatch = cleaned.match(/^(?:VALUE=DATE:)?(\d{8})$/);
+  // VALUE=DATE:20260301 or bare 20260301 (all-day event anchored to campus Eastern midnight)
+  const valueDateMatch = cleaned.match(/^(?:VALUE=DATE:)?(\d{4})(\d{2})(\d{2})$/i);
   if (valueDateMatch) {
-    const d = valueDateMatch[1];
-    return new Date(`${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}T00:00:00`);
+    const [, y, mo, d] = valueDateMatch;
+    const date = zonedWallTimeToUtc(
+      Number.parseInt(y, 10),
+      Number.parseInt(mo, 10),
+      Number.parseInt(d, 10),
+      0,
+      0,
+      0,
+      0,
+      resolveTimeZone(tzid),
+    );
+    return Number.isNaN(date.getTime()) ? undefined : date;
   }
 
   // 20260301T190000Z or 20260301T190000
-  const dtMatch = cleaned.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/);
+  const dtMatch = cleaned.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/i);
   if (dtMatch) {
     const [, y, mo, d, h, mi, s, z] = dtMatch;
 
     if (z) {
-      // Already UTC
       const date = new Date(`${y}-${mo}-${d}T${h}:${mi}:${s}Z`);
-      return isNaN(date.getTime()) ? undefined : date;
+      return Number.isNaN(date.getTime()) ? undefined : date;
     }
 
-    if (tzid) {
-      // We have timezone info — convert local time to UTC
-      const baseOffset = TZ_OFFSETS[tzid];
-      if (baseOffset !== undefined) {
-        // Create the date as if in UTC, then adjust by timezone offset
-        const utcDate = new Date(`${y}-${mo}-${d}T${h}:${mi}:${s}Z`);
-        // Check DST for US Eastern (offset is +1h during DST)
-        const isDST = tzid.includes("Eastern") || tzid.includes("New_York")
-          ? isEDT(utcDate) : false;
-        const offsetMinutes = baseOffset + (isDST ? 60 : 0);
-        utcDate.setUTCMinutes(utcDate.getUTCMinutes() - offsetMinutes);
-        return isNaN(utcDate.getTime()) ? undefined : utcDate;
-      }
-    }
-
-    // No timezone info and no Z — assume US Eastern (UNC's timezone)
-    const utcDate = new Date(`${y}-${mo}-${d}T${h}:${mi}:${s}Z`);
-    const isDST = isEDT(utcDate);
-    const eastOffset = -5 * 60 + (isDST ? 60 : 0);
-    utcDate.setUTCMinutes(utcDate.getUTCMinutes() - eastOffset);
-    return isNaN(utcDate.getTime()) ? undefined : utcDate;
+    const timeZone = resolveTimeZone(tzid);
+    const date = zonedWallTimeToUtc(
+      Number.parseInt(y, 10),
+      Number.parseInt(mo, 10),
+      Number.parseInt(d, 10),
+      Number.parseInt(h, 10),
+      Number.parseInt(mi, 10),
+      Number.parseInt(s, 10),
+      0,
+      timeZone,
+    );
+    return Number.isNaN(date.getTime()) ? undefined : date;
   }
 
   // Fallback: try native parsing
   const date = new Date(cleaned);
-  return isNaN(date.getTime()) ? undefined : date;
+  return Number.isNaN(date.getTime()) ? undefined : date;
 }
 
-function parseVEvents(ical: string): VEvent[] {
+export function parseVEvents(ical: string): VEvent[] {
   const unfolded = unfoldLines(ical);
   const lines = unfolded.split(/\r?\n/);
   const events: VEvent[] = [];
@@ -137,19 +147,17 @@ function parseVEvents(ical: string): VEvent[] {
     const colonIdx = line.indexOf(":");
     if (colonIdx < 0) continue;
 
-    let key = line.slice(0, colonIdx).toUpperCase();
+    // Preserve parameter value casing (e.g. TZID=America/New_York) while uppercasing property name
+    const rawKey = line.slice(0, colonIdx);
     const value = line.slice(colonIdx + 1);
+    const [propNameRaw, ...paramParts] = rawKey.split(";");
+    const key = propNameRaw.toUpperCase();
 
-    // Strip parameters from key (e.g., DTSTART;TZID=America/New_York)
-    const semiIdx = key.indexOf(";");
-
-    // For DTSTART/DTEND, preserve TZID info in value
-    if (semiIdx >= 0) {
-      const params = key.slice(semiIdx + 1);
-      key = key.slice(0, semiIdx);
-      if ((key === "DTSTART" || key === "DTEND") && params.startsWith("TZID=")) {
-        // Prepend TZID to value for parsing
-        current[key.toLowerCase() as keyof VEvent] = `${params}:${value}`;
+    if (key === "DTSTART" || key === "DTEND") {
+      const tzParam = paramParts.find((p) => /^TZID=/i.test(p));
+      if (tzParam) {
+        const tzVal = tzParam.slice(5).replace(/^["']|["']$/g, "");
+        current[key.toLowerCase() as "dtstart" | "dtend"] = `TZID=${tzVal}:${value}`;
         continue;
       }
     }
@@ -186,6 +194,7 @@ export async function parseIcalFeed(
     const response = await fetch(url, {
       headers: { "User-Agent": "SignalMapBot/1.0" },
       cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
       console.error(`iCal feed returned ${response.status}: ${url}`);

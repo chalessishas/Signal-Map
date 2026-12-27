@@ -8,7 +8,6 @@ import type { HeatLevel } from "@/lib/types";
 import { ErrorBoundary } from "@/components/error-boundary";
 import { getCurrentPeriod } from "@/lib/radio";
 import { AmbienceEngine } from "@/components/ambience-engine";
-import { NewscastPlayer } from "@/components/newscast-player";
 
 export const dynamic = "force-dynamic";
 
@@ -26,12 +25,17 @@ export default async function HomePage() {
 
   if (stale) {
     // Fire-and-forget with a 55s timeout to prevent runaway ingests
-    const timeout = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("Ingest timeout (55s)")), 55_000)
-    );
-    Promise.race([ingestAllSources(), timeout]).catch((err) => {
-      console.error("Background ingest failed:", err);
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => reject(new Error("Ingest timeout (55s)")), 55_000);
     });
+    Promise.race([ingestAllSources(), timeout])
+      .catch((err) => {
+        console.error("Background ingest failed:", err);
+      })
+      .finally(() => {
+        if (timeoutId) clearTimeout(timeoutId);
+      });
   }
   const rows = await prisma.building.findMany({
     select: {
@@ -105,7 +109,7 @@ export default async function HomePage() {
       />
       <section className="map-wrap">
         <ErrorBoundary>
-          <MapPanel initialBuildings={buildings} categories={categories} />
+          <MapPanel initialBuildings={buildings} categories={categories} initialPeriod={initialPeriod} />
         </ErrorBoundary>
       </section>
     </main>

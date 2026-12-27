@@ -2,7 +2,8 @@
 
 import { useEffect, useState, useMemo, useCallback } from "react";
 import { format } from "date-fns";
-import { createSupabaseBrowser } from "@/lib/supabase/client";
+import { createSupabaseBrowserOptional } from "@/lib/supabase/client";
+import { isEventHappeningNow } from "@/lib/time";
 import { SubmitEventForm } from "./submit-event-form";
 import type { BuildingSummary } from "@/lib/types";
 import type { User } from "@supabase/supabase-js";
@@ -78,9 +79,10 @@ export function EventSidebar({ buildings, categories, activeBuildings, totalEven
     return map;
   }, [buildings]);
 
-  // Track auth state
+  // Track auth state (gracefully skipped when Supabase public env vars are unset)
   useEffect(() => {
-    const supabase = createSupabaseBrowser();
+    const supabase = createSupabaseBrowserOptional();
+    if (!supabase) return;
     supabase.auth.getUser().then(({ data }) => setUser(data.user));
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       setUser(session?.user ?? null);
@@ -91,7 +93,7 @@ export function EventSidebar({ buildings, categories, activeBuildings, totalEven
   // Fetch community events
   useEffect(() => {
     fetch("/api/events/user")
-      .then((res) => res.json())
+      .then((res) => (res.ok ? res.json() : { events: [] }))
       .then((data) => setCommunityEvents(data.events ?? []))
       .catch(() => {});
   }, []);
@@ -101,7 +103,8 @@ export function EventSidebar({ buildings, categories, activeBuildings, totalEven
       setShowSubmitForm(true);
       return;
     }
-    const supabase = createSupabaseBrowser();
+    const supabase = createSupabaseBrowserOptional();
+    if (!supabase) return;
     await supabase.auth.signInWithOAuth({
       provider: "google",
       options: { redirectTo: `${window.location.origin}/auth/callback` },
@@ -138,6 +141,14 @@ export function EventSidebar({ buildings, categories, activeBuildings, totalEven
     }
     return counts;
   }, [events]);
+
+  // Hide zero-count categories once loaded (unless selected) and sort active categories by frequency
+  const visibleCategories = useMemo(() => {
+    if (loading) return categories;
+    return [...categories]
+      .filter((cat) => (categoryCounts.get(cat) ?? 0) > 0 || activeCategories.has(cat))
+      .sort((a, b) => (categoryCounts.get(b) ?? 0) - (categoryCounts.get(a) ?? 0) || a.localeCompare(b));
+  }, [categories, categoryCounts, activeCategories, loading]);
 
   // Filtered + searched events
   const filteredEvents = useMemo(() => {
@@ -265,23 +276,25 @@ export function EventSidebar({ buildings, categories, activeBuildings, totalEven
         </div>
 
         {/* Categories */}
-        <div className="event-sidebar-categories">
-          <h2 className="event-sidebar-section-title">Categories</h2>
-          <div className="event-sidebar-category-list">
-            {categories.map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                className={`event-sidebar-category${activeCategories.has(cat) ? " event-sidebar-category--active" : ""}`}
-                onClick={() => toggleCategory(cat)}
-              >
-                <span className="event-sidebar-category-icon">{getCategoryIcon(cat)}</span>
-                <span className="event-sidebar-category-name">{cat}</span>
-                <span className="event-sidebar-category-count">{categoryCounts.get(cat) ?? 0}</span>
-              </button>
-            ))}
+        {visibleCategories.length > 0 && (
+          <div className="event-sidebar-categories">
+            <h2 className="event-sidebar-section-title">Categories</h2>
+            <div className="event-sidebar-category-list">
+              {visibleCategories.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  className={`event-sidebar-category${activeCategories.has(cat) ? " event-sidebar-category--active" : ""}`}
+                  onClick={() => toggleCategory(cat)}
+                >
+                  <span className="event-sidebar-category-icon">{getCategoryIcon(cat)}</span>
+                  <span className="event-sidebar-category-name">{cat}</span>
+                  <span className="event-sidebar-category-count">{categoryCounts.get(cat) ?? 0}</span>
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Events */}
         <div className="event-sidebar-events">
@@ -306,7 +319,7 @@ export function EventSidebar({ buildings, categories, activeBuildings, totalEven
                 const now = new Date();
                 const start = new Date(event.startTime);
                 const end = event.endTime ? new Date(event.endTime) : null;
-                const isLive = start <= now && (!end || end >= now);
+                const isLive = isEventHappeningNow(start, end, now);
 
                 return (
                   <button
@@ -349,7 +362,7 @@ export function EventSidebar({ buildings, categories, activeBuildings, totalEven
                 const start = new Date(ce.startTime);
                 const end = ce.endTime ? new Date(ce.endTime) : null;
                 const now = new Date();
-                const isLive = start <= now && (!end || end >= now);
+                const isLive = isEventHappeningNow(start, end, now);
 
                 return (
                   <button

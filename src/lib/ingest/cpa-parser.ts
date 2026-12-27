@@ -3,8 +3,9 @@
  * Uses the WordPress REST API — events as custom post type.
  */
 import type { ParsedEvent } from "@/lib/ingest/types";
+import { CAMPUS_TIMEZONE, zonedWallTimeToUtc } from "@/lib/time";
 
-type WPEvent = {
+export type WPEvent = {
   id: number;
   date: string;
   title: { rendered: string };
@@ -37,14 +38,29 @@ function stripHtml(html: string): string {
     .trim();
 }
 
+const MONTHS: Record<string, number> = {
+  january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
+  july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
+};
+
 function extractDateFromContent(html: string): { start?: Date; end?: Date } {
   // Try to find date patterns in content like "Friday, March 14, 2025 at 7:30 PM"
-  const datePattern = /(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+(\w+ \d{1,2},?\s+\d{4})\s+(?:at\s+)?(\d{1,2}:\d{2}\s*[AP]M)?/i;
+  const datePattern =
+    /(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),?\s+(\d{4})(?:\s+(?:at\s+)?(\d{1,2}):(\d{2})\s*([AP]M))?/i;
   const match = html.match(datePattern);
   if (match) {
-    const dateStr = match[1] + (match[2] ? ` ${match[2]}` : "");
-    const d = new Date(dateStr);
-    if (!isNaN(d.getTime())) {
+    const month = MONTHS[match[1].toLowerCase()];
+    const day = Number.parseInt(match[2], 10);
+    const year = Number.parseInt(match[3], 10);
+    let hour = 0;
+    let minute = 0;
+    if (match[4] && match[5] && match[6]) {
+      hour = Number.parseInt(match[4], 10) % 12;
+      if (match[6].toUpperCase() === "PM") hour += 12;
+      minute = Number.parseInt(match[5], 10);
+    }
+    const d = zonedWallTimeToUtc(year, month, day, hour, minute, 0, 0, CAMPUS_TIMEZONE);
+    if (!Number.isNaN(d.getTime())) {
       return { start: d, end: undefined };
     }
   }
@@ -59,7 +75,7 @@ const VENUE_COORDS: Record<string, { lat: number; lng: number }> = {
   "Forest Theatre":    { lat: 35.9104, lng: -79.0556 },
 };
 
-function normalizeEvent(item: WPEvent): ParsedEvent | null {
+export function normalizeCpaEvent(item: WPEvent, now = new Date()): ParsedEvent | null {
   const title = stripHtml(item.title.rendered);
   if (!title) return null;
 
@@ -97,7 +113,7 @@ function normalizeEvent(item: WPEvent): ParsedEvent | null {
   if (!startTime || isNaN(startTime.getTime())) return null;
 
   // Skip past events
-  if (startTime < new Date(Date.now() - 24 * 60 * 60 * 1000)) return null;
+  if (startTime < new Date(now.getTime() - 24 * 60 * 60 * 1000)) return null;
 
   // Location — most CPA events are at Memorial Hall or Gerrard Hall
   let locationText = "Memorial Hall";
@@ -139,6 +155,7 @@ export async function parseCPA(url: string): Promise<ParsedEvent[]> {
       const response = await fetch(apiUrl, {
         headers: { "User-Agent": "SignalMapBot/1.0" },
         cache: "no-store",
+        signal: AbortSignal.timeout(15_000),
       });
 
       if (!response.ok) {
@@ -151,7 +168,7 @@ export async function parseCPA(url: string): Promise<ParsedEvent[]> {
       if (items.length === 0) break;
 
       for (const item of items) {
-        const parsed = normalizeEvent(item);
+        const parsed = normalizeCpaEvent(item);
         if (parsed) allEvents.push(parsed);
       }
 

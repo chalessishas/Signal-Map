@@ -1,8 +1,8 @@
 import { notFound } from "next/navigation";
 import Link from "next/link";
-import { format } from "date-fns";
 import { prisma } from "@/lib/prisma";
 import { getBuildingEventsWindow } from "@/lib/events";
+import { DEFAULT_EVENT_DURATION_MS, formatEasternDateTime } from "@/lib/time";
 import { CommentSection } from "@/components/comment-section";
 
 export default async function BuildingDetailPage({ params }: { params: Promise<{ id: string }> }) {
@@ -12,11 +12,17 @@ export default async function BuildingDetailPage({ params }: { params: Promise<{
 
   const { nowEvents, upcomingEvents } = await getBuildingEventsWindow(id);
 
+  const now = new Date();
+  const nullEndCutoff = new Date(now.getTime() - DEFAULT_EVENT_DURATION_MS);
+
   const pastEvents = await prisma.event.findMany({
     where: {
       buildingId: id,
       status: "ACTIVE",
-      endTime: { lt: new Date() },
+      OR: [
+        { endTime: { lt: now } },
+        { endTime: null, startTime: { lt: nullEndCutoff } },
+      ],
     },
     orderBy: { startTime: "desc" },
     take: 20,
@@ -29,14 +35,19 @@ export default async function BuildingDetailPage({ params }: { params: Promise<{
       </Link>
 
       <div style={{ marginBottom: 24 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <h1 style={{ margin: 0, fontFamily: "var(--font-display)", fontSize: 28, fontWeight: 600, color: "var(--ink)" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <h1 style={{ margin: 0, fontFamily: "var(--font-display)", fontSize: 28, fontWeight: 600, color: "var(--text-primary)" }}>
             {building.name}
           </h1>
           <span className="badge badge-campus">
             {building.campus === "NORTH" ? "North" : building.campus === "SOUTH" ? "South" : "Campus"}
           </span>
         </div>
+        {building.description && (
+          <p style={{ margin: "8px 0 0", fontSize: 14, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            {building.description}
+          </p>
+        )}
       </div>
 
       <div className="overlay-stats" style={{ maxWidth: 320, marginBottom: 24 }}>
@@ -52,28 +63,33 @@ export default async function BuildingDetailPage({ params }: { params: Promise<{
 
       {nowEvents.length > 0 && (
         <section style={{ marginBottom: 24 }}>
-          <h2 style={{ fontFamily: "var(--font-display)", fontSize: 14, textTransform: "uppercase", letterSpacing: 0.8, color: "var(--ink-faint)", marginBottom: 12 }}>
+          <h2 style={{ fontFamily: "var(--font-display)", fontSize: 14, textTransform: "uppercase", letterSpacing: 0.8, color: "var(--text-tertiary)", marginBottom: 12 }}>
             Happening Now
           </h2>
           <div className="event-list">
             {nowEvents.map((event) => (
-              <article className="event-card event-card--live" key={event.id}>
+              <article className={`event-card event-card--live${event.isCLE ? " event-card--cle" : ""}`} key={event.id}>
                 <div className="event-card-top">
                   <span className="live-dot" />
+                  {event.isCLE && <span className="cle-badge-inline">CLE</span>}
                   <strong>{event.title}</strong>
                 </div>
                 <div className="event-card-meta">
-                  {format(event.startTime, "MMM d, h:mm a")}
-                  {event.endTime && ` – ${format(event.endTime, "h:mm a")}`}
+                  {formatEasternDateTime(event.startTime, "short")}
+                  {event.endTime && ` – ${formatEasternDateTime(event.endTime, "time")}`}
+                  {" ET"}
                 </div>
                 {event.locationText && <div className="event-card-loc">{event.locationText}</div>}
                 {event.description && (
-                  <p style={{ fontSize: 13, color: "var(--ink-soft)", marginTop: 6, lineHeight: 1.5 }}>
+                  <p style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 6, lineHeight: 1.5 }}>
                     {event.description.slice(0, 250)}
                     {event.description.length > 250 ? "..." : ""}
                   </p>
                 )}
-                {event.category && <span className="badge badge-sm">{event.category}</span>}
+                <div className="event-card-badges">
+                  {event.isCLE && <span className="badge badge-cle">CLE Credit</span>}
+                  {event.category && <span className="badge badge-sm">{event.category}</span>}
+                </div>
               </article>
             ))}
           </div>
@@ -81,7 +97,7 @@ export default async function BuildingDetailPage({ params }: { params: Promise<{
       )}
 
       <section style={{ marginBottom: 24 }}>
-        <h2 style={{ fontFamily: "var(--font-display)", fontSize: 14, textTransform: "uppercase", letterSpacing: 0.8, color: "var(--ink-faint)", marginBottom: 12 }}>
+        <h2 style={{ fontFamily: "var(--font-display)", fontSize: 14, textTransform: "uppercase", letterSpacing: 0.8, color: "var(--text-tertiary)", marginBottom: 12 }}>
           Next 3 Days
         </h2>
         <div className="event-list">
@@ -89,22 +105,27 @@ export default async function BuildingDetailPage({ params }: { params: Promise<{
             <p className="subtle">No upcoming events</p>
           ) : (
             upcomingEvents.map((event) => (
-              <article className="event-card" key={event.id}>
+              <article className={`event-card${event.isCLE ? " event-card--cle" : ""}`} key={event.id}>
                 <div className="event-card-top">
+                  {event.isCLE && <span className="cle-badge-inline">CLE</span>}
                   <strong>{event.title}</strong>
                 </div>
                 <div className="event-card-meta">
-                  {format(event.startTime, "EEE MMM d, h:mm a")}
-                  {event.endTime && ` – ${format(event.endTime, "h:mm a")}`}
+                  {formatEasternDateTime(event.startTime, "weekday")}
+                  {event.endTime && ` – ${formatEasternDateTime(event.endTime, "time")}`}
+                  {" ET"}
                 </div>
                 {event.locationText && <div className="event-card-loc">{event.locationText}</div>}
                 {event.description && (
-                  <p style={{ fontSize: 13, color: "var(--ink-soft)", marginTop: 6, lineHeight: 1.5 }}>
+                  <p style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 6, lineHeight: 1.5 }}>
                     {event.description.slice(0, 250)}
                     {event.description.length > 250 ? "..." : ""}
                   </p>
                 )}
-                {event.category && <span className="badge badge-sm">{event.category}</span>}
+                <div className="event-card-badges">
+                  {event.isCLE && <span className="badge badge-cle">CLE Credit</span>}
+                  {event.category && <span className="badge badge-sm">{event.category}</span>}
+                </div>
               </article>
             ))
           )}
@@ -113,7 +134,7 @@ export default async function BuildingDetailPage({ params }: { params: Promise<{
 
       {pastEvents.length > 0 && (
         <section style={{ marginBottom: 24 }}>
-          <h2 style={{ fontFamily: "var(--font-display)", fontSize: 14, textTransform: "uppercase", letterSpacing: 0.8, color: "var(--ink-faint)", marginBottom: 12 }}>
+          <h2 style={{ fontFamily: "var(--font-display)", fontSize: 14, textTransform: "uppercase", letterSpacing: 0.8, color: "var(--text-tertiary)", marginBottom: 12 }}>
             Past Events
           </h2>
           <div className="event-list">
@@ -123,12 +144,13 @@ export default async function BuildingDetailPage({ params }: { params: Promise<{
                   <strong>{event.title}</strong>
                 </div>
                 <div className="event-card-meta">
-                  {format(event.startTime, "EEE MMM d, h:mm a")}
-                  {event.endTime && ` – ${format(event.endTime, "h:mm a")}`}
+                  {formatEasternDateTime(event.startTime, "weekday")}
+                  {event.endTime && ` – ${formatEasternDateTime(event.endTime, "time")}`}
+                  {" ET"}
                 </div>
                 {event.locationText && <div className="event-card-loc">{event.locationText}</div>}
                 {event.description && (
-                  <p style={{ fontSize: 13, color: "var(--ink-soft)", marginTop: 6, lineHeight: 1.5 }}>
+                  <p style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 6, lineHeight: 1.5 }}>
                     {event.description.slice(0, 250)}
                     {event.description.length > 250 ? "..." : ""}
                   </p>
